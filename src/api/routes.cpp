@@ -18,6 +18,7 @@
 
 #include "api/codec.hpp"
 #include "api/ids.hpp"
+#include "api/job_guard.hpp"
 #include "db/database.hpp"
 #include "graph_cache.hpp"
 #include "segmenter.hpp"
@@ -110,7 +111,8 @@ struct RunNotFound : std::runtime_error {
     explicit RunNotFound(const std::string& id) : std::runtime_error("no run with id " + id) {}
 };
 
-void create_result(const httplib::Request& req, httplib::Response& res, db::Database& db, GraphCache& cache) {
+void create_result(const httplib::Request& req, httplib::Response& res, db::Database& db, GraphCache& cache,
+                   JobLimiter& jobs) {
     const auto t0 = Clock::now();
     const std::string run_id = req.matches[1];
     if (!has_json_content_type(req)) {
@@ -129,48 +131,58 @@ void create_result(const httplib::Request& req, httplib::Response& res, db::Data
         send_error(res, 400, "invalid_parameter", e.what(), {{"field", e.field()}});
         return;
     }
-    // The graph depends only on the run's (immutable) image and the graph parameters, so it
-    // is shared by every request that differs only in spectral parameters (k, method, ...).
-    const auto lookup_start = Clock::now();
-    GraphCache::Lookup lookup;
-    try {
-        lookup = cache.get_or_build(graph_cache_key(run_id, params), [&db, &run_id, &params] {
-            const std::optional<std::string> encoded = db.run_image(run_id);
-            if (!encoded) throw RunNotFound(run_id);
-            const cv::Mat bgr = decode_image(*encoded);
-            if (bgr.empty()) throw std::runtime_error("stored image of run " + run_id + " does not decode");
-            return prepare_graph(bgr, params);
-        });
-    } catch (const RunNotFound&) {
-        send_error(res, 404, "run_not_found", "no run with id " + run_id);
-        return;
-    }
-    const double lookup_ms = std::chrono::duration<double, std::milli>(Clock::now() - lookup_start).count();
-
-    SegmentationResult output = segment_graph(*lookup.graph, params);
-    // Only a result that built its graph is charged for building it.
-    if (lookup.outcome == CacheOutcome::Miss) charge_graph_timings(output, lookup.graph->timings);
-    if (!output.ok) {
-        send_error(res, 422, "segmentation_failed", output.message.empty() ? output.status : output.message,
-                   {{"status", output.status}, {"metrics", metrics_to_json(output)}});
-        return;
-    }
     db::NewResult row;
-    row.id = new_uuid();
-    row.run_id = run_id;
-    row.params_json = params_to_json(params).dump();
-    json metrics = metrics_to_json(output);
-    metrics["cache"] = {
-        {"graph", to_string(lookup.outcome)},
-        // Wall time this request spent obtaining the graph: building it (miss), finding it
-        // (hit) or waiting for a concurrent build (shared).
-        {"lookup_ms", lookup_ms},
-        // What building this graph cost when it was built; for a miss, this request paid it.
-        {"graph_build_ms", lookup.graph->timings.total_ms},
-    };
-    row.metrics_json = metrics.dump();
-    row.superpixel_labels_png = encode_label_png(output.superpixel_labels);
-    row.region_labels_png = encode_label_png(output.region_map);
+    {
+        // Slot covers only the CPU work (graph lookup/build, spectral clustering, PNG encoding);
+        // it is released before the database insert.
+        const JobGuard job(jobs);
+        if (!job.acquired()) {
+            res.set_header("Retry-After", "1");
+            send_error(res, 503, "server_busy", "too many segmentations running; retry shortly");
+            return;
+        }
+        // The graph depends only on the run's (immutable) image and the graph parameters, so it
+        // is shared by every request that differs only in spectral parameters (k, method, ...).
+        const auto lookup_start = Clock::now();
+        GraphCache::Lookup lookup;
+        try {
+            lookup = cache.get_or_build(graph_cache_key(run_id, params), [&db, &run_id, &params] {
+                const std::optional<std::string> encoded = db.run_image(run_id);
+                if (!encoded) throw RunNotFound(run_id);
+                const cv::Mat bgr = decode_image(*encoded);
+                if (bgr.empty()) throw std::runtime_error("stored image of run " + run_id + " does not decode");
+                return prepare_graph(bgr, params);
+            });
+        } catch (const RunNotFound&) {
+            send_error(res, 404, "run_not_found", "no run with id " + run_id);
+            return;
+        }
+        const double lookup_ms = std::chrono::duration<double, std::milli>(Clock::now() - lookup_start).count();
+
+        SegmentationResult output = segment_graph(*lookup.graph, params);
+        // Only a result that built its graph is charged for building it.
+        if (lookup.outcome == CacheOutcome::Miss) charge_graph_timings(output, lookup.graph->timings);
+        if (!output.ok) {
+            send_error(res, 422, "segmentation_failed", output.message.empty() ? output.status : output.message,
+                       {{"status", output.status}, {"metrics", metrics_to_json(output)}});
+            return;
+        }
+        row.id = new_uuid();
+        row.run_id = run_id;
+        row.params_json = params_to_json(params).dump();
+        json metrics = metrics_to_json(output);
+        metrics["cache"] = {
+            {"graph", to_string(lookup.outcome)},
+            // Wall time this request spent obtaining the graph: building it (miss), finding it
+            // (hit) or waiting for a concurrent build (shared).
+            {"lookup_ms", lookup_ms},
+            // What building this graph cost when it was built; for a miss, this request paid it.
+            {"graph_build_ms", lookup.graph->timings.total_ms},
+        };
+        row.metrics_json = metrics.dump();
+        row.superpixel_labels_png = encode_label_png(output.superpixel_labels);
+        row.region_labels_png = encode_label_png(output.region_map);
+    }
     const std::optional<db::ResultRecord> stored = db.insert_result(row);
     if (!stored) {
         send_error(res, 404, "run_not_found", "no run with id " + run_id);
@@ -244,7 +256,8 @@ json cache_stats_json(const CacheStats& s) {
 
 }  // namespace
 
-void register_routes(httplib::Server& server, db::Database& db, GraphCache& cache, const ApiLimits& limits) {
+void register_routes(httplib::Server& server, db::Database& db, GraphCache& cache, JobLimiter& jobs,
+                     const ApiLimits& limits) {
     // Leaves room for multipart framing around a maximal image.
     server.set_payload_max_length(limits.max_upload_bytes + (64u << 10));
 
@@ -264,8 +277,8 @@ void register_routes(httplib::Server& server, db::Database& db, GraphCache& cach
         else send_error(res, 404, "run_not_found", "no run with id " + id);
     });
     server.Post("/api/runs/" + kUuid + "/results",
-                [&db, &cache](const httplib::Request& req, httplib::Response& res) {
-                    create_result(req, res, db, cache);
+                [&db, &cache, &jobs](const httplib::Request& req, httplib::Response& res) {
+                    create_result(req, res, db, cache, jobs);
                 });
     server.Get("/api/cache", [&cache](const httplib::Request&, httplib::Response& res) {
         send_data(res, 200, cache_stats_json(cache.stats()), Clock::now());

@@ -75,6 +75,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 .muted { color: var(--muted); }
 .error { background: var(--error-bg); color: var(--error-text); padding: 8px 12px; border-radius: 6px; margin: 0; }
+.error .retry { margin-left: 12px; }
 .notice { background: var(--notice-bg); padding: 8px 12px; border-radius: 6px; margin: 0; }
 .saved { color: var(--ok); font-weight: 600; }
 

@@ -11,6 +11,7 @@
 
 #include <unistd.h>
 
+#include "api/job_guard.hpp"
 #include "api/routes.hpp"
 #include "db/database.hpp"
 #include "graph_cache.hpp"
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
     int db_wait_s = 30;
     std::size_t cache_graphs = 8;
     std::size_t cache_mb = 1024;
+    std::size_t max_jobs = 2;
     const char* env_web = std::getenv("SEG_WEB_ROOT");
     std::string web_root = env_web ? env_web : "";
     try {
@@ -58,6 +60,10 @@ int main(int argc, char** argv) {
                 const long long mb = std::stoll(v);
                 if (mb < 0 || mb > (1LL << 20)) throw std::invalid_argument("--cache-mb must be in [0, 1048576]");
                 cache_mb = static_cast<std::size_t>(mb);
+            } else if (arg == "--max-jobs") {
+                const long long n = std::stoll(v);
+                if (n < 1 || n > 1000) throw std::invalid_argument("--max-jobs must be in [1, 1000]");
+                max_jobs = static_cast<std::size_t>(n);
             }
             else if (arg == "--web-root") web_root = v;
             else throw std::invalid_argument("unknown option " + arg);
@@ -66,7 +72,8 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n"
                   << "usage: seg_server [--host H] [--port P] [--db URL] [--db-pool N] [--db-wait SECONDS]\n"
-                     "                  [--cache-graphs N (0 = off)] [--cache-mb MB safety cap] [--web-root DIR]\n";
+                     "                  [--cache-graphs N (0 = off)] [--cache-mb MB safety cap] [--web-root DIR]\n"
+                     "                  [--max-jobs N concurrent segmentations, default 2]\n";
         return 1;
     }
 
@@ -111,8 +118,9 @@ int main(int argc, char** argv) {
     sigaction(SIGTERM, &action, nullptr);
 
     seg::GraphCache cache(cache_graphs, cache_mb << 20);
+    seg::api::JobLimiter jobs(max_jobs);
     httplib::Server server;
-    seg::api::register_routes(server, db, cache, limits);
+    seg::api::register_routes(server, db, cache, jobs, limits);
     // The built React app, served from the same origin as the API (no CORS needed). Only
     // /assets is a file mount: httplib checks mounts before routes on every GET, so mounting
     // "/" would make each API request look for a file first and let a file shadow a route.

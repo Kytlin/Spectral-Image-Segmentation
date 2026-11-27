@@ -52,6 +52,7 @@ export default function App() {
   const [busy, setBusy] = useState(null); // "upload" | "segment" | null
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState(null);
+  const [retry, setRetry] = useState(null); // {runId, params} of a request the server rejected as busy
   const [overlay, setOverlay] = useState("segmentation");
   const [savingId, setSavingId] = useState(null);
   const [clearing, setClearing] = useState(false);
@@ -81,6 +82,7 @@ export default function App() {
     setCurrent(null);
     setError(null);
     setNotice(null);
+    setRetry(null);
     setBusy("upload");
     try {
       const r = await uploads.current.run((signal) => api.upload(file, signal));
@@ -103,9 +105,13 @@ export default function App() {
       setError(e.message);
       return;
     }
-    const runId = run.run_id;
+    runSegment(run.run_id, params);
+  }
+
+  async function runSegment(runId, params) {
     setError(null);
     setNotice(null);
+    setRetry(null);
     setBusy("segment");
     try {
       const r = await segments.current.run((signal) => api.segment(runId, params, signal));
@@ -113,7 +119,11 @@ export default function App() {
       setCurrent({ result: r.value.data, requestMs: r.value.meta.request_ms, roundTripMs: r.value.roundTripMs });
       setBusy(null);
     } catch (e) {
-      setError(`Segmentation failed: ${describe(e)}`);
+      if (e?.status === 503 && e.code === "server_busy") {
+        setRetry({ runId, params });
+      } else {
+        setError(`Segmentation failed: ${describe(e)}`);
+      }
       setBusy(null);
     }
   }
@@ -216,6 +226,14 @@ export default function App() {
         {error && (
           <p className="error" role="alert">
             {error}
+          </p>
+        )}
+        {retry && (
+          <p className="error" role="alert" data-testid="server-busy">
+            Server is busy: too many segmentations are running.
+            <button type="button" className="secondary retry" onClick={() => runSegment(retry.runId, retry.params)}>
+              Retry
+            </button>
           </p>
         )}
         {notice && <p className="notice">{notice}</p>}

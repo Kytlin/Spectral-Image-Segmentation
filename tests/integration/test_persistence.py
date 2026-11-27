@@ -134,7 +134,7 @@ class Server:
 
 
 PG = Postgres()
-SERVER = Server(PG.url)
+SERVER = Server(PG.url, "--max-jobs", "8")
 
 
 def http(method, path, body=None, ctype=None, timeout=120, base=None):
